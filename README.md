@@ -1,77 +1,179 @@
-# FastAPI AI Wrapper API
+# NLP Text Analytics Pipeline
 
-[![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/downloads/release/python-3110/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.103.0-009688.svg?style=flat&logo=fastapi)](https://fastapi.tiangolo.com)
-[![Docker](https://img.shields.io/badge/Docker-Ready-2496ED.svg?style=flat&logo=docker)](https://www.docker.com/)
+A containerized text-analytics project combining a **live FastAPI inference service** with a **Medallion batch ETL pipeline (`Bronze → Silver → Gold` Parquet + DuckDB)**. Both paths share a single `InferenceService` engine supporting optional OpenAI-compatible LLM inference with automatic fallback to a local `scikit-learn` TF-IDF + Logistic Regression classifier.
 
- **Context:** A proof-of-work containerized API demonstrating enterprise-ready backend practices. Built to showcase proficiency with Python, asynchronous programming, Pydantic validation, and Docker containerization.
+## Architecture
 
-## Overview
+```mermaid
+flowchart LR
+    subgraph Batch["Batch Medallion ETL (pipeline/)"]
+        RAW["CSV / JSONL Source"] --> BRONZE["Bronze Parquet\n(all-string, Hive-partitioned)"]
+        BRONZE --> VAL["Validate & Dedupe\n(sha256 + 7 rules)"]
+        VAL -->|"bad / dup rows"| QUAR["Quarantine Parquet"]
+        VAL -->|"valid rows"| SILVER["Silver Enrich\n(skip existing hashes)"]
+    end
 
-This project is a lightweight, scalable FastAPI wrapper designed to interface with external AI models (e.g., LLMs for text analysis). It currently mocks the AI processing latency and inference, focusing on clean architecture, strong typing, and deployment readiness.
+    subgraph Shared["Shared Engine (app/services/)"]
+        INF["InferenceService\n(auto / llm / local)"]
+        LOCAL["LocalNLPService\n(TF-IDF + LogReg)"]
+        LLM["External LLM API\n(optional JSON mode)"]
+        INF --> LOCAL
+        INF -.->|"if LLM_API_KEY set"| LLM
+    end
+
+    subgraph Serving["Live API & Warehouse"]
+        CLIENT["HTTP Client"] --> API_A["POST /api/v1/analyze"]
+        API_A --> INF
+        SILVER --> INF
+        SILVER --> DUCK["DuckDB Warehouse\n(star schema + views)"]
+        QUAR --> DUCK
+        DUCK --> GOLD["Gold Parquet Exports\n(4 analytics tables)"]
+        DUCK -.->|"read_only=True"| API_R["GET /api/v1/analytics/*"]
+    end
+```
 
 ### Key Features
-- **Asynchronous Execution:** Built with async/await to handle high concurrency, crucial for slow AI/LLM network calls.
-- **Strict Data Validation:** Utilizes Pydantic models to ensure payload integrity and generate strict JSON schemas.
-- **Containerized:** Fully reproducible Docker environment ready for AWS/cloud deployment.
-- **Self-Documenting:** Automatic interactive API documentation via Swagger UI.
+- **Shared inference engine:** Live API requests and batch ETL runs call the exact same `InferenceService`, preventing drift between real-time and batch predictions.
+- **LLM with automatic fallback:** In `auto` mode, if `LLM_API_KEY` is configured and the upstream call fails or times out, traffic falls back to the offline `LocalNLPService` and records `fallback_triggered: true`.
+- **Medallion Parquet storage:** Immutable raw Bronze snapshots (including malformed JSON lines), cleaned/enriched Silver records, and Gold analytical exports.
+- **Quality gate & quarantine:** Rejects invalid rows without aborting the batch using 7 error codes (`MALFORMED_JSON`, `MISSING_EVENT_ID`, `MISSING_SOURCE`, `BLANK_OR_NULL_TEXT`, `TEXT_TOO_LONG`, `INVALID_TIMESTAMP`, `DUPLICATE_CONTENT_IN_BATCH`).
+- **Two-layer idempotency:** Computes `sha256(normalized_source | normalized_text)` to skip already-ingested rows *before* running inference, plus a SQL `WHERE NOT EXISTS` guard during DuckDB loads.
+- **Analytical SQL:** DuckDB star schema (`fact_enriched_texts`, `dim_source`, `pipeline_runs`, `quarantine_records`) and 4 views computing `SUM OVER`, 3-row rolling `AVG`, `LAG` deltas, `ROW_NUMBER` tie-breaking, exact `QUANTILE_CONT` p95 latency, and per-class precision/recall/F1.
+- **UTC consistency:** Forces `SET TimeZone = 'UTC';` on DuckDB read connections so timestamps match across Windows and Linux Docker.
 
 ---
 
-## Technology Stack
-- **Framework:** FastAPI (Python)
-- **Server:** Uvicorn
-- **Validation:** Pydantic
-- **DevOps:** Docker
+## Project Layout
+
+```text
+nlp-text-analytics-pipeline/
+├── app/
+│   ├── config.py                # Pydantic Settings + computed data/SQL paths
+│   ├── main.py                  # App factory, lifespan init, router wiring
+│   ├── routers/                 # /health, /api/v1/analyze, /api/v1/analytics/*
+│   ├── schemas/                 # Request/response contracts
+│   └── services/                # LocalNLPService, InferenceService, AnalyticsService
+├── pipeline/
+│   ├── sample_data.py           # Deterministic synthetic CSV generator (seed=42)
+│   ├── ingest.py                # Stage 1: CSV/JSONL -> Bronze Parquet
+│   ├── validate.py              # Stage 2: Quality rules, sha256 hash, Quarantine
+│   ├── transform.py             # Stage 3: Idempotent Silver enrichment
+│   ├── aggregate.py             # Stage 4: DuckDB loader, Gold Parquet, run log
+│   └── run_pipeline.py          # CLI orchestrator
+├── sql/
+│   ├── schema.sql               # Star schema & audit DDL
+│   └── analytics.sql            # 4 DuckDB analytical views
+├── test/                        # Offline pytest suite (14 tests using tmp_path)
+├── data/                        # Gitignored local Bronze/Silver/Gold + DuckDB
+├── Dockerfile                   # Non-root python:3.11-slim runtime image
+├── .dockerignore
+├── .env.example
+├── requirements.txt             # Runtime dependencies
+└── requirements-dev.txt         # Runtime + pytest dependencies
+```
 
 ---
 
-## Getting Started
+## Quick Start (Windows PowerShell)
 
-### Option 1: Run via Docker
+*Requirements: Python 3.11+ (containerized on `python:3.11-slim`; also verified locally on Python 3.14 on Windows) and optionally Docker Desktop.*
 
-1. **Build the image:**
+1. **Clone and create an isolated virtual environment:**
+   ```powershell
+   git clone [https://github.com/nayanbuchade03/nlp-text-analytics-pipeline.git](https://github.com/nayanbuchade03/nlp-text-analytics-pipeline.git)
+   cd nlp-text-analytics-pipeline
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   python -m pip install --upgrade pip
+   python -m pip install -r requirements-dev.txt
+   ```
+   *(Mac/Linux: `source .venv/bin/activate`)*
 
-   docker build -t fastapi-ai-mock .
+2. **Optional — configure environment variables:**
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+   Leave `LLM_API_KEY` blank to run fully offline using `LocalNLPService`. Never commit `.env`.
 
-2. **Run the container:**
+3. **Generate sample data and run the pipeline twice (verifies idempotency):**
+   ```powershell
+   python -m pipeline.sample_data
+   python -m pipeline.run_pipeline --input data\raw\support_tickets_sample.csv --provider local
+   python -m pipeline.run_pipeline --input data\raw\support_tickets_sample.csv --provider local
+   ```
+   Run 1 ingests 168 raw rows (`160` valid enriched, `8` quarantined). Run 2 skips all `160` valid rows (`enriched=0`, `skipped=160`).
 
-   docker run -d -p 8000:8000 --name ai-wrapper-api fastapi-ai-mock
+4. **Start the API and open Swagger UI:**
+   ```powershell
+   python -m uvicorn app.main:app --reload
+   ```
+   Visit `http://127.0.0.1:8000/docs`.
 
-3. **Access the API Documentation:** Open http://localhost:8000/docs in your browser.
+5. **Run the automated test suite:**
+   ```powershell
+   python -m pytest -v
+   ```
 
-### Option 2: Run Locally
+---
 
-1. **Clone and setup virtual environment:**
+## Using Your Own Real Dataset
 
-   git clone <your-repo-url>
-   cd fastapi-ai-mock
-   python -m venv venv
+Pass any `.csv` or `.jsonl` file with `--input`:
 
-2. **Activate environment:**
-   - Windows: .\venv\Scripts\Activate.ps1
-   - Mac/Linux: source venv/bin/activate
-3. **Install dependencies and run:**
+```powershell
+python -m pipeline.run_pipeline --input path\to\your_file.csv --provider local
+```
 
-   pip install -r requirements.txt
+| Column | Required | Expected Format |
+| :--- | :--- | :--- |
+| `event_id` | Yes | Non-empty string identifier |
+| `source` | Yes | Non-empty channel name (lowercased internally) |
+| `event_ts` | Yes | ISO 8601 timestamp (naive defaults to UTC; offsets converted to UTC) |
+| `text` | Yes | Non-blank string up to `MAX_TEXT_LENGTH` (default `10000`) |
+| `true_sentiment` | No | `Positive`, `Neutral`, or `Negative` (case-insensitive); invalid/missing values are treated as unlabeled and excluded from accuracy metrics |
 
-   python -m uvicorn main:app --reload
-
+Use `--provider auto` to call your configured LLM with local fallback, or `--provider llm` for strict LLM-only mode.
 
 ---
 
 ## API Endpoints
 
-| Method | Endpoint | Description |
+| Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `POST` | `/api/v1/analyze` | Accepts text payload, simulates AI inference, returns sentiment and keywords. |
-| `GET`  | `/health` | Liveness probe for container orchestration monitoring. |
+| `GET` | `/health` | Readiness flags (`local_nlp_loaded`, `llm_configured`, `warehouse_ready`) |
+| `POST` | `/api/v1/analyze` | Single-text sentiment + keyword analysis (`auto` / `llm` / `local`) |
+| `GET` | `/api/v1/analytics/summary` | KPIs, daily window metrics, source breakdown, model eval, quarantine counts |
+| `GET` | `/api/v1/analytics/runs` | Recent batch run audit records (`limit` 1–200, default 20) |
+| `GET` | `/api/v1/analytics/quarantine` | Rejected rows (`run_id` filter, `limit` 1–500, default 50; omits `text_raw`) |
 
-### Example Payload (/api/v1/analyze)
+---
 
-{
+## Run with Docker
 
-      "text": "The new enterprise deployment strategy drastically reduced latency.",
+```powershell
+docker build -t nlp-text-analytics:latest .
+docker run -d -p 8000:8000 -v "${PWD}\data:/app/data" --name nlp-pipeline nlp-text-analytics:latest
+```
 
-      "include_keywords": true
-}
+Run a batch job inside the container against the mounted `data\` volume:
+
+```powershell
+docker exec nlp-pipeline python -m pipeline.run_pipeline --input /app/data/raw/support_tickets_sample.csv --provider local
+```
+
+Stop and remove the container when finished (preserves host `data\`):
+
+```powershell
+docker stop nlp-pipeline
+docker rm nlp-pipeline
+```
+
+---
+
+## Honest Scope & Known Limitations
+
+- **Synthetic data & seed corpus:** `pipeline/sample_data.py` generates synthetic support-ticket text with intentional quality defects to verify quarantine, idempotency, and SQL metrics. `LocalNLPService` is trained on a 36-sentence tech/ops seed corpus; high accuracy on the synthetic sample (e.g., ~98.75% on seed=42) reflects template overlap, not real-world generalization.
+- **Quarantine grows on re-runs:** Valid facts are strictly idempotent, while rejected rows generate new `quarantine_id` UUIDs per run to preserve a per-run audit trail.
+- **Row-based rolling average:** `rolling_3d_avg_texts` uses `ROWS BETWEEN 2 PRECEDING AND CURRENT ROW` (previous 2 present dates), not a calendar date spine.
+- **Single-writer DuckDB lock:** DuckDB supports concurrent readers or one writer at a time. Avoid launching `run_pipeline` while another process holds a write lock or open long-lived connection.
+- **Readiness nuance:** `warehouse_ready` checks whether `warehouse.duckdb` exists on disk. If an initial run fails before Gold views are created, `warehouse.duckdb` exists (created for `pipeline_runs`) without views until a run succeeds.
