@@ -1,0 +1,14 @@
+.git
+.venv
+venv
+__pycache__
+.pytest_cache
+.ruff_cache
+.env
+.env.local
+data
+test
+requirements-dev.txt
+*.duckdb
+*.duckdb.wal
+*.md

@@ -3,6 +3,8 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
+.pytest_cache/
+.ruff_cache/
 
 # Virtual Environments
 venv/
@@ -15,8 +17,10 @@ Pipfile.lock
 .env
 .env.local
 
-# Docker
-.dockerignore
+# Pipeline Data & Embedded Warehouse
+data/
+*.duckdb
+*.duckdb.wal
 
 # IDEs and Editors
 .vscode/

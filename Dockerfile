@@ -12,6 +12,11 @@ RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
 COPY app/ ./app/
+COPY pipeline/ ./pipeline/
+COPY sql/ ./sql/
+
+RUN mkdir -p /app/data/raw /app/data/bronze /app/data/silver/enriched /app/data/silver/quarantine /app/data/gold && \
+    chown -R appuser:appgroup /app/data
 
 USER appuser
 
